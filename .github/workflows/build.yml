@@ -1,0 +1,80 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Generate Android platform
+        run: |
+          flutter create --platforms=android .
+          rm -rf test
+          python3 - <<'PY'
+          from pathlib import Path
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          text = manifest.read_text()
+          marker = '<manifest xmlns:android="http://schemas.android.com/apk/res/android">'
+          if "android.permission.INTERNET" not in text:
+              text = text.replace(marker, marker + '\\n    <uses-permission android:name="android.permission.INTERNET"/>')
+          if "android.permission.QUERY_ALL_PACKAGES" not in text:
+              text = text.replace(marker, marker + '\\n    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"/>')
+          manifest.write_text(text)
+
+          # Add native installed-app listing without the incompatible device_apps plugin.
+          mkdir -p android/app/src/main/kotlin/com/example/apk_agent
+          cat > android/app/src/main/kotlin/com/example/apk_agent/MainActivity.kt <<'KT'
+          package com.example.apk_agent
+
+          import android.content.pm.PackageManager
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+
+          class MainActivity: FlutterActivity() {
+            override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+              super.configureFlutterEngine(flutterEngine)
+              MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "agentx/apps").setMethodCallHandler { call, result ->
+                if (call.method == "getInstalledApps") {
+                  try {
+                    val pm = packageManager
+                    val apps = pm.getInstalledApplications(PackageManager.GET_META_DATA)
+                      .filter { pm.getLaunchIntentForPackage(it.packageName) != null && it.packageName != packageName }
+                      .map { mapOf("appName" to pm.getApplicationLabel(it).toString(), "packageName" to it.packageName) }
+                      .sortedBy { (it["appName"] as String).lowercase() }
+                    result.success(apps)
+                  } catch (e: Exception) { result.error("APP_LIST", e.message, null) }
+                } else result.notImplemented()
+              }
+            }
+          }
+          KT
+          # Ensure the Android compile SDK meets current AndroidX/plugin metadata.
+          for name in ("android/app/build.gradle.kts", "android/app/build.gradle"):
+              gradle = Path(name)
+              if gradle.exists():
+                  text = gradle.read_text()
+                  text = text.replace("compileSdk = flutter.compileSdkVersion", "compileSdk = 36")
+                  text = text.replace("compileSdkVersion flutter.compileSdkVersion", "compileSdkVersion 36")
+                  gradle.write_text(text)
+          PY
+      - name: Get packages
+        run: flutter pub get
+      - name: Build release APK
+        run: flutter build apk --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk-agent-release
+          path: build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
